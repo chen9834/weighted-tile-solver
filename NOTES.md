@@ -1,53 +1,125 @@
-# Weighted 4x4 Rotate-and-Flip 求解器说明
+# Implementation notes
 
-## 问题
-- 4x4 棋盘每格黑白两色。
-- 18 种带价移动：每个 2x2 区块可顺时针转、逆时针转、水平翻、垂直翻（按题面计价）。
-- 每例给出起始局面、目标局面与 18 个价格，求最小总成本；不可达输出 -1。
+## Representation
 
-## 核心变换
-- 棋盘与棋盘格图案逐格异或后，每种移动都化为 16 个比特的纯置换。
-- 置换不改变 1 的个数：起终 popcount 不同即不可达，直接输出 -1。
-- 起终相同直接输出 0，不进搜索。
+- Bit `i` is cell `i` in row-major order. Boards are XORed with the
+  checkerboard `0x5A5A`; in that form every move is a pure permutation of
+  the 16 bits and popcount is invariant.
+- Move application uses byte tables: `y = LO[i][x & 255] | HI[i][x >> 8]`.
+  States are plain ints; `g` values live in a flat 65536-entry list
+  reused across cases and reset via a touched list.
+- Only top/bottom halves have precomputed abstract transitions
+  (neighbour tuples per abstract state): internal moves are
+  deterministic, seam moves have one incoming bit from the other half
+  and contribute two edges (incoming 0 and 1). Left/right pairs are
+  built and evaluated in transposed coordinates, where they are
+  top/bottom pairs; evaluating several left/right pairs transposes the
+  board once and reuses it.
 
-## 搜索
-- 单向 A*，从目标局面反向搜索，弧价取逆向移动的价格。
-- 起点第一次被关闭时，其距离即精确最优成本。
-- 距离存放在扁平的 65536 格数组里，前沿用成本桶维护，内层循环不用字典和堆。
-- 价格先除以最大公约数缩放，结果再乘回，桶距随之压缩。
+## Search
 
-## 启发式：可加模式数据库
-- 棋盘切成上下两个 8 比特半盘（或左右转置切法）。
-- 接缝移动的价格在两半之间无损切分：两半份额之和等于原价。
-- 内部移动只改变一个半盘；接缝移动在两半的增量分别不超过各自份额。
-- 因此两半距离之和永不高估真实剩余成本，启发可采纳且一致。
-- 任意非负切分都成立，切分比例只影响启发强度，不影响正确性。
-- 半盘已解时该半份额给 0、另一半拿满全价，避免零价边造成高估。
+- Reverse A* from target `g` to start `s`. Arc `i` (permutation `i`)
+  costs `w[i ^ 1]` in gcd-scaled units (no doubling). Arcs with
+  `w[i ^ 1] >= 3 * w[i]` are dropped (three inverse turns are no dearer).
+- Frontier: preallocated Dial bucket array scanned by a monotone cursor
+  over `f`; entries are packed `(g << 16) | state` and popped LIFO
+  within a bucket. A neighbour with `f` at or below the current bucket
+  is pushed straight onto the current stack (zero-slack dive), which
+  dives along f-plateaus instead of sweeping them breadth-first; LIFO
+  tie-breaking is essential on plateau-heavy cases.
+- A tentative goal cost `upper` cuts arcs that cannot beat it; moves are
+  sorted by price so the neighbour loop can break early. `upper` also
+  truncates extra PDB pair builds (below).
+- `EVAL` records the stage at which a state's heuristic was last
+  re-estimated with the extra pairs.
 
-## 延迟求值
-- 开局只建一对模式数据库。
-- 展开达到阈值后才懒建第二对（转置切法），再往后建第三对（不同接缝切分）。
-- 额外数据库只在节点即将关闭时重估：估值变大就重新入桶，否则展开。
-- 不做全队列重排，省掉反复扫描前沿的开销。
+## Pattern databases
 
-## 等价权重特例
-- 价格除以公约数后全相等时，走专用单位成本数据库。
-- 接缝价翻倍计价，让一步接缝移动能给两半各记 1。
-- 半盘已解时返回全零表，另一半拿满价。
+- `build_pdb` runs Dial Dijkstra over the reversed abstract graph from
+  the goal half. Traversing permutation `j` there undoes an abstract
+  arc priced by move `j`, so the edge cost is the seam share of `w[j]`
+  (full price for internal moves) — getting this direction wrong
+  overestimates and breaks exactness (caught against the official
+  files during development).
+- Seam shares are integers summing to the seam price `c`, split in the
+  ratio of the halves' cheapest internal moves and clamped to
+  `[1, c-1]` (`c = 1` goes to the dearer-internal half). A half already
+  matching at the root takes share 0, the other the full price, and is
+  built up to the bound only (capping at root distance 0 would erase
+  the penalty for disturbing it). Share-ratio variants (equal, mean,
+  harmonic/geometric mean, Hamming-weighted, exponent ≠ 1, clamp 0/2)
+  were swept; cheapest-internal ratio with rounding was best.
+- The build stops when the root half is finalised or the cursor reaches
+  the bound (tentative root distance, tightened when the root is
+  touched, never above a caller-supplied cap); unfinalised states are
+  capped at that distance, admissible and consistent for any cap.
+  Edges are sorted by cost and the relaxation loop breaks once
+  `d + c >= bound` (such a relaxation can neither finalise a state
+  below the cap nor improve the bound). Zero-cost edges dive in the
+  current bucket. When the cap fits in a byte, capping is a
+  `bytes.translate` over a finalised-distance bytearray (sentinel 255).
+- Clustered edge costs (≤ 2 distinct values, hence few fat Dial layers)
+  switch to a bitset build: a layer is a 256-bit mask, mapped through
+  each cost group's edges by bigint dimension permutations (fold the
+  dropped seam dimension, swap dimensions, set/duplicate the constant
+  incoming dimension; seam pairs share a cost and map once through
+  their union descriptor). Image descriptors were verified against the
+  neighbour tables for every half/edge, and bitset PDBs against the
+  scalar build on random weights. Distinct-cost thresholds 3–6 and
+  always-bitset were slower on dispersed prices (many thin layers).
+- First orientation: only one pair is built to start, in the orientation
+  with the larger popcount-imbalance lower bound
+  `imbalance * cheapest seam price + 3 * weaker-half mismatch`
+  (prices gcd-scaled first, so the score is scale-invariant). This was
+  worth roughly 10 ms over the earlier weaker-half-Hamming choice.
+- Lazy stages (thresholds swept on the official corpus): transposed
+  pair at 96 expansions, extreme-split pair (direction favouring the
+  harder-looking half) at 320, remaining extreme pairs at 768. Extra
+  pairs are built harder-half-first and truncated by the remaining
+  `upper` allowance, and evaluated only when a node is about to be
+  closed; if the re-estimate raises `f`, the node is re-queued.
+  Neighbour bucket keys are clamped to at least the current bucket
+  `f`, because a re-queued node's neighbours can have primary estimates
+  below the current bucket and would otherwise be lost.
 
-## 剪枝
-- 某移动价格达到其逆向移动三倍时删除：连做三次逆向移动等价且不更贵。
-- 该剪枝在投影图内同样成立，模式数据库的可采纳性不受影响。
+## Measurements (sandbox)
 
-## 合规
-- 只用 Python 标准库：gc、math、os、sys 与公开的 operator.itemgetter。
-- 无 ctypes、无子进程、无网络、无内嵌数据表；表全部运行时懒建。
-- 正式路径读 /input/*.in、写 /output/*.out，同名对应，文件名排序保证确定性。
-- 无 /input 时走 stdin/stdout，方便本地调试。
+Warm `solve_text` medians, four official files: ex1-brief ~0.24 ms,
+ex2-edges ~17–18 ms, p1-practice ~40–41 ms, p2-practice ~47 ms; total
+~104–107 ms depending on sandbox load (best observed bench sum
+103.9 ms), down from ~135 ms before this optimisation round, against a
+target of 90 ms — **not reached**. Cold single process for all four
+files ~121–123 ms median including ~17 ms import (mostly source
+compile). Baseline warm total was ~546 ms.
 
-## 验证
-- 四组公开范例输出逐字节一致。
-- 与独立原始盘面 Dijkstra 大量随机及定向对拍一致，
-  含等价权重乘半盘已解、低价分布与极端接缝切分。
-- 双 PYTHONHASHSEED 输出逐字节一致，确定性成立。
-- 极端分布下单文件耗时远低于时限，无超时风险。
+Where the time goes (official corpus, per pass): 314 PDB builds
+(~280 primary halves + extra pairs for hard cases) at ~175 µs average
+is roughly 55 ms, a little over half the total; scalar builds finalise
+~115 abstract states with ~1.3k relaxations each in pure Python loops.
+The A* search expands ~7.7k nodes with ~45k pushes and ~110k neighbour
+iterations, roughly 45 ms including per-case setup. Parsing is ~0.5 ms.
+
+Things tried that did not help (measured, then reverted): building only
+the harder half first and the full pair lazily (heuristic too weak,
+expansions explode: ~180 ms); single-half extra PDBs; PDB cap
+truncation at any fraction/multiple of cheap lower bounds or the other
+half's cap (expansions explode); earlier/later lazy thresholds beyond
+the swept optimum; gap-triggered lazy builds; extreme-before-transposed
+stage order; push-time extra-pair evaluation; FIFO buckets; reversed
+dive order; cost-partitioned TB+LR sum instead of max; black/white and
+diagonal-quadrant partitions (much weaker); simultaneous two-half PDB
+builds; unrolled/generated relax loops; seam-pair-batched relaxations;
+candidate-mask relaxations; combined 65536-entry move tables (warm gain
+~2–6 ms but 3–27 ms construction, a cold loss); greedy/A* pre-passes
+for an initial PDB bound (bound quality or cost insufficient).
+
+## Correctness checks
+
+- Official four files: byte-exact diff (`bench.py`).
+- 512 random cases (uniform / high-contrast / all-100 / cheap, 128
+  each, seed 20261230) match `baseline_main.py` exactly
+  (`crosscheck.py`).
+- Bitset image descriptors verified against neighbour tables for all
+  halves/edges; bitset PDBs equal scalar PDBs on 300 random
+  weight/share/bound trials; scalar PDBs equal brute-force Dijkstra
+  with cap on 500 random trials.
