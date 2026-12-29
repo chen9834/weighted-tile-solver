@@ -1,195 +1,185 @@
+"""Exact minimum-cost solver for the weighted 4x4 rotate-and-flip puzzle.
+
+1. XOR with the checkerboard turns every move into a pure permutation of the
+   16 bits. The number of set bits is then invariant, so a search never has
+   more than C(16,8) = 12870 states, and unequal counts mean -1.
+2. A move priced at least three times its inverse is dropped (three inverse
+   turns give the same board and cost no more).
+3. Bidirectional search by increasing cost. All states at the same cost form
+   one layer; a move is applied to a whole layer at once, only when its price
+   is reached, using operator.itemgetter and set operations (C speed).
+4. Edges that join the two sides without a shared state are collected by a
+   final sweep over the moves already queued on the forward side.
+"""
+import gc
 import os
 import sys
-from array import array
+from operator import itemgetter
 
-CHECK = 0x5A5A
-
-# Moves: nine 2x2 blocks, clockwise then counter-clockwise.
-# After xoring a board with the checkerboard pattern, the flip part of a
-# move disappears and every move is a pure permutation of the 16 bits.
-MOVES = []
-for _r in range(3):
-    for _c in range(3):
-        _a = _r * 4 + _c
-        _b = _a + 1
-        _d = _a + 4
-        _e = _a + 5
-        MOVES.append(((_a, _b), (_b, _e), (_e, _d), (_d, _a)))
-        MOVES.append(((_a, _d), (_d, _e), (_e, _b), (_b, _a)))
+INF = 1 << 30
+RING = 127  # ring buffer mask; every price is at most 100 < 128
 
 
-def build_tables():
-    """TABLES[i][state] = state after move i, for all 65536 states."""
-    or_tables = {}
-
-    def or_table(c):
-        t = or_tables.get(c)
-        if t is None:
-            t = bytes(x | c for x in range(256))
-            or_tables[c] = t
-        return t
-
-    tables = []
-    for mv in MOVES:
-        src_mask = 0
-        for s, _d in mv:
-            src_mask |= 1 << s
-        lo = []
-        hi = []
-        for x in range(256):
-            v = x & ~(src_mask & 255)
-            for s, d in mv:
-                if s < 8 and (x >> s) & 1:
-                    v |= 1 << d
-            lo.append(v)
-            v = (x << 8) & ~src_mask
-            for s, d in mv:
-                if s >= 8 and (x >> (s - 8)) & 1:
-                    v |= 1 << d
-            hi.append(v)
-        lo_low = bytes(v & 255 for v in lo)
-        lo_high = bytes(v >> 8 for v in lo)
-        low = bytearray()
-        high = bytearray()
-        for h in range(256):
-            low += lo_low.translate(or_table(hi[h] & 255))
-            high += lo_high.translate(or_table(hi[h] >> 8))
-        buf = bytearray(131072)
-        buf[0::2] = low
-        buf[1::2] = high
-        tables.append(array("H", bytes(buf)))
-    return tables
+IDS = list(range(65536))
+BLOCKS = (0, 1, 2, 4, 5, 6, 8, 9, 10)
+TURNS = (((0, 1), (1, 5), (5, 4), (4, 0)),   # clockwise
+         ((0, 4), (4, 5), (5, 1), (1, 0)))  # anticlockwise
 
 
-TABLES = build_tables()
-DIST_F = [-1] * 65536
-DIST_B = [-1] * 65536
-POP = [bin(i).count("1") for i in range(256)]
+def build_table(i):
+    """State -> state after move i (in xored form), built when first needed.
+
+    A move only permutes bits a, a+1, a+4, a+5, so the table is the identity
+    with whole slices moved. All tables share the int objects in IDS.
+    """
+    a = BLOCKS[i >> 1]
+    stride = 64 << a
+    width = 1 << a
+    images = []  # images[v] = where the six bits starting at bit a go from v
+    for old in range(64):
+        new = old & 0b001100  # bits a+2 and a+3 are not in the block
+        for src, dst in TURNS[i & 1]:
+            new |= ((old >> src) & 1) << dst
+        images.append(new << a)
+    if width >= 16:  # long blocks: append them in order, writing each entry once
+        table = []
+        for high in range(0, 65536, stride):
+            for y in images:
+                table += IDS[high + y:high + y + width]
+    else:  # short blocks: fill by long strided slices instead
+        table = [None] * 65536
+        for old, y in enumerate(images):
+            x = old << a
+            for low in range(width):
+                table[x + low::stride] = IDS[y + low::stride]
+    return table
 
 
-def solve_one(s, g, w):
-    if s == g:
-        return 0
-    if POP[s & 255] + POP[s >> 8] != POP[g & 255] + POP[g >> 8]:
-        return -1
-    dist_f = DIST_F
-    dist_b = DIST_B
-    vis_f = [s]
-    vis_b = [g]
-    dist_f[s] = 0
-    dist_b[g] = 0
-    buck_f = [[] for _ in range(64)]
-    buck_b = [[] for _ in range(64)]
-    buck_f[0] = [s]
-    buck_b[0] = [g]
-    order = sorted(range(18), key=w.__getitem__)
-    moves_f = [(w[i], TABLES[i]) for i in order]
-    moves_b = [(w[i], TABLES[i ^ 1]) for i in order]
-    cur_f = 0
-    cur_b = 0
-    best = 1 << 30
-    while True:
-        while cur_f < len(buck_f) and not buck_f[cur_f]:
-            cur_f += 1
-        while cur_b < len(buck_b) and not buck_b[cur_b]:
-            cur_b += 1
-        if cur_f >= len(buck_f) or cur_b >= len(buck_b):
-            break
-        if cur_f + cur_b >= best:
-            break
-        if cur_f <= cur_b:
-            bucket = buck_f[cur_f]
-            buck_f[cur_f] = []
-            for u in bucket:
-                if dist_f[u] != cur_f:
-                    continue
-                db = dist_b[u]
-                if db >= 0 and cur_f + db < best:
-                    best = cur_f + db
-                for wi, tab in moves_f:
-                    nd = cur_f + wi
-                    if nd >= best:
-                        break
-                    v = tab[u]
-                    if v == u:
-                        continue
-                    dv = dist_f[v]
-                    if dv < 0 or nd < dv:
-                        if dv < 0:
-                            vis_f.append(v)
-                        dist_f[v] = nd
-                        if nd >= len(buck_f):
-                            buck_f.extend([[] for _ in range(nd - len(buck_f) + 256)])
-                        buck_f[nd].append(v)
-                        db = dist_b[v]
-                        if db >= 0 and nd + db < best:
-                            best = nd + db
+def search(s, g, w, tables, ring_f, ring_b):
+    """Cheapest cost from state s to state g (s != g, known to be reachable)."""
+    moves_f = []
+    moves_b = []
+    for i in range(18):
+        price = w[i]
+        if price >= 3 * w[i ^ 1]:
+            continue  # dominated by three turns the other way
+        tab = tables[i]
+        if tab is None:
+            tab = tables[i] = build_table(i)
+        inv = tables[i ^ 1]
+        if inv is None:
+            inv = tables[i ^ 1] = build_table(i ^ 1)
+        moves_f.append((price, tab))
+        moves_b.append((price, inv))  # walk the edge backwards
+    for bucket in ring_f:
+        bucket.clear()
+    for bucket in ring_b:
+        bucket.clear()
+
+    seen_f = {s}
+    seen_b = {g}
+    layers_f = [(0, {s})]
+    layers_b = [(0, {g})]
+    getter = itemgetter(s, s)
+    for price, tab in moves_f:
+        ring_f[price].append((getter, tab))
+    getter = itemgetter(g, g)
+    for price, tab in moves_b:
+        ring_b[price].append((getter, tab))
+
+    best = INF
+    df = db = 0  # every state within this cost of its end has been found
+    while df + db + 1 < best:
+        forward = len(layers_f[-1][1]) <= len(layers_b[-1][1])
+        if forward:
+            df += 1
+            dist, ring, moves = df, ring_f, moves_f
+            seen, other_seen, other_layers = seen_f, seen_b, layers_b
         else:
-            bucket = buck_b[cur_b]
-            buck_b[cur_b] = []
-            for u in bucket:
-                if dist_b[u] != cur_b:
-                    continue
-                df = dist_f[u]
-                if df >= 0 and cur_b + df < best:
-                    best = cur_b + df
-                for wi, tab in moves_b:
-                    nd = cur_b + wi
-                    if nd >= best:
+            db += 1
+            dist, ring, moves = db, ring_b, moves_b
+            seen, other_seen, other_layers = seen_b, seen_f, layers_f
+        bucket = ring[dist & RING]
+        if not bucket:
+            continue
+        found = set()
+        add = found.update
+        for getter, tab in bucket:
+            add(getter(tab))
+        bucket.clear()
+        new = found.difference(seen)
+        if not new:
+            continue
+        seen |= new
+        (layers_f if forward else layers_b).append((dist, new))
+        if not new.isdisjoint(other_seen):
+            for d2, layer in other_layers:
+                if dist + d2 >= best:
+                    break
+                if not new.isdisjoint(layer):
+                    best = dist + d2
+                    break
+        getter = itemgetter(*new) if len(new) > 1 else itemgetter(*new, *new)
+        for price, tab in moves:
+            ring[(dist + price) & RING].append((getter, tab))
+
+    # Final sweep: forward edges not yet applied (cost above df) that land in
+    # the backward set. Any path cheaper than `best` crosses one of these or
+    # passes through a state both sides already hold.
+    dist = df + 1
+    last = df + 100
+    while dist < best and dist <= last:
+        for getter, tab in ring_f[dist & RING]:
+            image = getter(tab)
+            if not seen_b.isdisjoint(image):
+                hit = seen_b.intersection(image)
+                for d2, layer in layers_b:
+                    if dist + d2 >= best:
                         break
-                    v = tab[u]
-                    if v == u:
-                        continue
-                    dv = dist_b[v]
-                    if dv < 0 or nd < dv:
-                        if dv < 0:
-                            vis_b.append(v)
-                        dist_b[v] = nd
-                        if nd >= len(buck_b):
-                            buck_b.extend([[] for _ in range(nd - len(buck_b) + 256)])
-                        buck_b[nd].append(v)
-                        df = dist_f[v]
-                        if df >= 0 and nd + df < best:
-                            best = nd + df
-    for v in vis_f:
-        dist_f[v] = -1
-    for v in vis_b:
-        dist_b[v] = -1
-    return best if best < (1 << 29) else -1
+                    if not hit.isdisjoint(layer):
+                        best = dist + d2
+                        break
+        dist += 1
+    return best
 
 
 def solve_text(text):
     toks = text.split()
     if not toks:
         return ""
-    t = int(toks[0])
-    idx = 1
+    ring_f = [[] for _ in range(RING + 1)]
+    ring_b = [[] for _ in range(RING + 1)]
+    tables = [None] * 18
     out = []
-    for _ in range(t):
-        ss = toks[idx]
-        gs = toks[idx + 1]
-        idx += 2
-        w = [int(x) for x in toks[idx:idx + 18]]
-        idx += 18
-        s = int(ss[::-1], 2) ^ CHECK
-        g = int(gs[::-1], 2) ^ CHECK
-        out.append(str(solve_one(s, g, w)))
+    for pos in range(1, 1 + 20 * int(toks[0]), 20):
+        # bit i = cell i; 0x5A5A is the checkerboard
+        s = int(toks[pos][::-1], 2) ^ 0x5A5A
+        g = int(toks[pos + 1][::-1], 2) ^ 0x5A5A
+        if s.bit_count() != g.bit_count():
+            out.append("-1")
+        elif s == g:
+            out.append("0")
+        else:
+            w = list(map(int, toks[pos + 2:pos + 20]))
+            out.append(str(search(s, g, w, tables, ring_f, ring_b)))
     return "\n".join(out) + "\n"
 
 
 def main():
+    gc.disable()  # no reference cycles are created
+    names = []
     if os.path.isdir("/input"):
         names = [n for n in os.listdir("/input") if n.endswith(".in")]
-        if names:
-            os.makedirs("/output", exist_ok=True)
-            for name in names:
-                with open(os.path.join("/input", name)) as f:
-                    result = solve_text(f.read())
-                out_name = name[:-3] + ".out"
-                with open(os.path.join("/output", out_name), "w") as f:
-                    f.write(result)
-            return
-    sys.stdout.write(solve_text(sys.stdin.read()))
+    if not names:  # local testing only
+        sys.stdout.write(solve_text(sys.stdin.read()))
+        return
+    for name in names:
+        with open("/input/" + name) as f:
+            result = solve_text(f.read())
+        os.makedirs("/output", exist_ok=True)
+        with open("/output/" + name[:-3] + ".out", "w") as f:
+            f.write(result)
+    os._exit(0)  # output is closed; skip freeing the tables
 
 
 if __name__ == "__main__":
